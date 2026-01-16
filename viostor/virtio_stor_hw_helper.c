@@ -284,6 +284,9 @@ RhelDoReadWrite(PVOID DeviceExtension, PSRB_TYPE Srb)
     return result;
 }
 
+/* Issue R: In case of error, this function sets the SRB status, but the caller
+ * will always overwrite it with SRB_STATUS_ERROR. No impact, other than losing
+ * some information on what went wrong. */
 BOOLEAN
 RhelDoUnMap(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
 {
@@ -342,6 +345,11 @@ RhelDoUnMap(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
      * processing_srbs[] pointers, causing memory corruption.
      * Possible fix: Add bounds check: if (BlockDescrCount > 16) return error?
      */
+    /* Issue T: blk_discard is now owned by this request until it is done, but
+     * there is only one instance per device.  Unless we prevent them,
+     * concurrent UNMAP requests may break each other, causing data corruption
+     * by writing to the discard parameters while the device reads them, thus
+     * potentially causing random areas to be discarded. */
     for (i = 0; i < BlockDescrCount; i++)
     {
         ULONGLONG blockDescrStartingLba;
@@ -378,6 +386,9 @@ RhelDoUnMap(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
 
     srbExt->sg[0].physAddr = StorPortGetPhysicalAddress(DeviceExtension, NULL, &srbExt->vbr.out_hdr, &fragLen);
     srbExt->sg[0].length = sizeof(srbExt->vbr.out_hdr);
+    /* Issue S: Does not check for physical continuity.  If not physically
+     * contiguous, this may have the device read wrong data, leading to data
+     * corruption. Also unclear whether this page is pinned in memory. */
     srbExt->sg[1].physAddr = MmGetPhysicalAddress(&adaptExt->blk_discard[0]);
     srbExt->sg[1].length = sizeof(blk_discard_write_zeroes) * BlockDescrCount;
     srbExt->sg[2].physAddr = StorPortGetPhysicalAddress(DeviceExtension, NULL, &srbExt->vbr.status, &fragLen);
@@ -407,6 +418,10 @@ RhelDoUnMap(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     /* Issue A (reliability): read without barrier, may see stale value from Reset */
     if (adaptExt->reset_in_progress)
     {
+        /* Related to issue R: We should return `FALSE` here, but then the
+         * caller would overwrite the status code.  This seems like a
+         * work-around that indicates this function really should return the
+         * SRB status. */
         SRB_SET_DATA_TRANSFER_LENGTH(Srb, 0);
         CompleteRequestWithStatus(DeviceExtension, Srb, SRB_STATUS_BUS_RESET);
         return TRUE;
